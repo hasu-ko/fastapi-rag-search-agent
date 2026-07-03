@@ -1,12 +1,17 @@
 """Motor de búsqueda y extracción de contenido web.
 
-Expone dos capacidades reutilizables:
-    query_combined(query)   -> lista de resultados {title, href, body}
-    scrape_all_async(urls)  -> contenido limpio (markdown) de varias páginas
+Expone cuatro capacidades reutilizables:
+    query_combined(query)           -> lista de resultados {title, href, body}
+    query_images(query)             -> lista de imágenes {title, image, thumbnail, url}
+    download_images(...)            -> descarga y guarda imágenes en {dest}/{juego}/{personaje}/
+    scrape_all_async(urls)          -> contenido limpio (markdown) de varias páginas
 """
 
 import asyncio
 import concurrent.futures
+import mimetypes
+import re
+from pathlib import Path
 
 import httpx
 import primp
@@ -41,6 +46,204 @@ def query_ddg(query):
             return list(ddgs.text(query, max_results=8))
     except Exception:
         return []
+
+
+def query_images(query, max_results=12):
+    """Busca imágenes en DuckDuckGo. Devuelve URLs directas a las imágenes."""
+    try:
+        with DDGS() as ddgs:
+            return [
+                {
+                    "title": r.get("title", ""),
+                    "image": r.get("image", ""),
+                    "thumbnail": r.get("thumbnail", ""),
+                    "url": r.get("url", ""),
+                }
+                for r in ddgs.images(query, max_results=max_results)
+                if r.get("image")
+            ]
+    except Exception:
+        return []
+
+
+# Plataformas de arte/social que priorizamos en la búsqueda de personajes
+_ART_PLATFORMS = [
+    "pixiv",
+    "pinterest",
+    "artstation",
+    "deviantart",
+    "twitter",
+    "x.com",
+]
+
+
+def _query_images_single(query: str, max_results: int) -> list:
+    """Worker bloqueante: una sola búsqueda DDG."""
+    try:
+        with DDGS() as ddgs:
+            return [
+                {
+                    "title": r.get("title", ""),
+                    "image": r.get("image", ""),
+                    "thumbnail": r.get("thumbnail", ""),
+                    "url": r.get("url", ""),
+                }
+                for r in ddgs.images(query, max_results=max_results)
+                if r.get("image")
+            ]
+    except Exception:
+        return []
+
+
+def _to_hashtags(text: str) -> str:
+    """Convierte un nombre a hashtag CamelCase.
+
+    Ejemplos:
+        "Encore"          -> "#Encore"
+        "Wuthering Waves" -> "#WutheringWaves"
+        "Genshin Impact"  -> "#GenshinImpact"
+    """
+    words = re.sub(r"[^\w\s]", "", text).split()
+    return "#" + "".join(w.capitalize() for w in words if w)
+
+
+def query_images_art(
+    base_query: str,
+    max_results: int = 12,
+    hashtags: list[str] | None = None,
+) -> list:
+    """Busca imágenes del personaje en múltiples plataformas en paralelo.
+
+    Siempre lanza 3 búsquedas simultáneas en DuckDuckGo:
+      1. Base:   '{query} character art render'              (general, alta calidad)
+      2. Pixiv:  '{query} character art pixiv'               (ilustraciones)
+      3. Social: '{query} character art pinterest artstation' (variedad)
+
+    Si se proporcionan `hashtags` (ej. ["#Encore", "#WutheringWaves"]),
+    lanza una 4ª búsqueda adicional con esos hashtags exactos:
+      4. Hashtag: '#Encore #WutheringWaves character art'
+
+    Fusiona los resultados, eliminando duplicados por URL de imagen.
+    Los resultados de plataformas de arte/social van primero.
+    """
+    queries = [
+        (f"{base_query} character art render",               max_results),
+        (f"{base_query} character art pixiv",                max_results // 2),
+        (f"{base_query} character art pinterest artstation", max_results // 2),
+    ]
+
+    # Búsqueda por hashtag: solo si el usuario la pidió explícitamente
+    if hashtags:
+        cleaned = " ".join(
+            h if h.startswith("#") else f"#{h}"
+            for h in hashtags
+            if h.strip()
+        )
+        queries.append((f"{cleaned} character art", max_results // 2))
+
+    workers = len(queries)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = [ex.submit(_query_images_single, q, n) for q, n in queries]
+        lotes = [f.result() for f in concurrent.futures.as_completed(futures, timeout=12.0)]
+
+    # Detectar si el resultado viene de una plataforma de arte/social
+    def _is_art_platform(item: dict) -> bool:
+        url = (item.get("url") or "").lower()
+        return any(p in url for p in _ART_PLATFORMS)
+
+    # Deduplicar por URL de imagen y ordenar: art-platforms/social primero
+    seen_images: set[str] = set()
+    art: list = []
+    rest: list = []
+    for lote in lotes:
+        for item in lote:
+            img_url = item.get("image", "")
+            if not img_url or img_url in seen_images:
+                continue
+            seen_images.add(img_url)
+            if _is_art_platform(item):
+                art.append(item)
+            else:
+                rest.append(item)
+
+    return art + rest
+
+
+
+
+def _slugify(text: str) -> str:
+    """Convierte texto en un slug seguro para usar en rutas de carpetas."""
+    text = text.lower().strip()
+    text = re.sub(r"[^\w\s-]", "", text, flags=re.UNICODE)
+    text = re.sub(r"[\s_]+", "-", text)
+    text = re.sub(r"-+", "-", text)
+    return text.strip("-") or "sin-nombre"
+
+
+async def _download_single_image(
+    client: httpx.AsyncClient, url: str, dest_path: Path, idx: int
+) -> dict:
+    """Descarga una imagen y la guarda. Devuelve info del resultado."""
+    try:
+        resp = await client.get(url, timeout=8.0, follow_redirects=True)
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type", "image/jpeg")
+        ext = mimetypes.guess_extension(content_type.split(";")[0].strip()) or ".jpg"
+        # Normalizar extensiones comunes
+        if ext in (".jpe", ".jpeg"):
+            ext = ".jpg"
+        elif ext == ".svg+xml":
+            ext = ".svg"
+        file_path = dest_path / f"img_{idx:02d}{ext}"
+        file_path.write_bytes(resp.content)
+        return {"ok": True, "path": str(file_path), "url": url, "size_kb": round(len(resp.content) / 1024, 1)}
+    except Exception as e:
+        return {"ok": False, "url": url, "error": str(e)}
+
+
+async def download_images(
+    images: list,
+    juego: str,
+    personaje: str,
+    max_imgs: int = 8,
+    dest_dir: str = "./imagenes",
+) -> dict:
+    """Descarga una lista de imágenes ({image: url, title: ...}) y las guarda en
+    {dest_dir}/{juego-slug}/{personaje-slug}/img_NN.ext
+
+    Retorna:
+        carpeta   : ruta de la carpeta creada
+        guardadas : lista de {path, url, size_kb}
+        fallidas  : lista de {url, error}
+        total     : número de imágenes guardadas con éxito
+    """
+    juego_slug = _slugify(juego)
+    personaje_slug = _slugify(personaje)
+    dest_path = Path(dest_dir) / juego_slug / personaje_slug
+    dest_path.mkdir(parents=True, exist_ok=True)
+
+    urls = [img["image"] for img in images[:max_imgs] if img.get("image")]
+
+    async with httpx.AsyncClient(
+        headers={"User-Agent": USER_AGENT},
+        follow_redirects=True,
+        timeout=8.0,
+    ) as client:
+        tareas = [
+            _download_single_image(client, url, dest_path, idx + 1)
+            for idx, url in enumerate(urls)
+        ]
+        resultados = await asyncio.gather(*tareas, return_exceptions=False)
+
+    guardadas = [r for r in resultados if r.get("ok")]
+    fallidas  = [r for r in resultados if not r.get("ok")]
+
+    return {
+        "carpeta": str(dest_path),
+        "guardadas": guardadas,
+        "fallidas": fallidas,
+        "total": len(guardadas),
+    }
 
 
 def query_searxng_instance(inst, query):
